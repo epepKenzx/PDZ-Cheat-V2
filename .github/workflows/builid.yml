@@ -15,7 +15,7 @@ jobs:
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: "8.7"
       - name: Tulis proyek
         run: |
           mkdir -p pdz && cd pdz
@@ -461,4 +461,147 @@ jobs:
                           sh("am force-stop " + pkg, null);
                           log("Baca save...");
                           original = readRemote(path);
-          
+                          if (original.length < 1000) throw new Exception("Save terlalu kecil (" + original.length + " byte), dibatalkan.");
+                          String txt = new String(original, StandardCharsets.UTF_8);
+                          int before = playerItemCount(txt);
+
+                          String edited = SaveEdit.addItem(txt, row[0], count,
+                                  Integer.parseInt(row[2]), Integer.parseInt(row[3]));
+                          JSONObject chk = new JSONObject(stripBom(edited));
+                          JSONArray arr = chk.getJSONObject("player").getJSONArray("items");
+                          if (arr.length() != before + 1 || !row[0].equals(arr.getJSONObject(0).getString("id"))) {
+                              throw new Exception("Pemeriksaan hasil gagal, save tidak diubah.");
+                          }
+
+                          log("Backup & tulis...");
+                          saveLocalCopy(original);
+                          writeRemote(path + ".bak", original);
+                          byte[] data = edited.getBytes(StandardCharsets.UTF_8);
+                          writeRemote(path, data);
+                          byte[] back = readRemote(path);
+                          if (!Arrays.equals(back, data)) throw new Exception("Verifikasi tulis gagal.");
+                          log("OK: +" + count + " " + row[0] + ". Buka game.");
+                      } catch (Throwable t) {
+                          log("GAGAL: " + t.getMessage());
+                          if (original != null && path != null) {
+                              try {
+                                  writeRemote(path, original);
+                                  log("Save asli dikembalikan.");
+                              } catch (Throwable t2) {
+                                  log("Pengembalian otomatis gagal. Tekan RESTORE DARI .BAK.");
+                              }
+                          }
+                      }
+                  });
+              }
+
+              private void saveLocalCopy(byte[] data) {
+                  try (FileOutputStream o = new FileOutputStream(new File(getFilesDir(), "last_original.json"))) {
+                      o.write(data);
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private byte[] loadLocalCopy() {
+                  File f = new File(getFilesDir(), "last_original.json");
+                  if (!f.exists()) return null;
+                  try (FileInputStream in = new FileInputStream(f)) {
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      drain(in, bo);
+                      return bo.toByteArray();
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private void restore() {
+                  worker.execute(() -> {
+                      if (!ready()) return;
+                      try {
+                          String pkg = detectPackage();
+                          String path = "/storage/emulated/0/Android/data/" + pkg + "/files/" + SAVE_NAME;
+                          log("Stop game...");
+                          sh("am force-stop " + pkg, null);
+                          byte[] src;
+                          String from;
+                          try {
+                              src = readRemote(path + ".bak");
+                              from = ".bak";
+                          } catch (Exception e) {
+                              src = loadLocalCopy();
+                              from = "salinan di aplikasi";
+                              if (src == null) throw new Exception("Tidak ada .bak maupun salinan cadangan.");
+                          }
+                          playerItemCount(new String(src, StandardCharsets.UTF_8));
+                          writeRemote(path, src);
+                          if (!Arrays.equals(readRemote(path), src)) throw new Exception("Verifikasi gagal.");
+                          log("OK: save dikembalikan dari " + from + ".");
+                      } catch (Throwable t) {
+                          log("GAGAL: " + t.getMessage());
+                      }
+                  });
+              }
+          }
+          PDZEOF
+          mkdir -p app/src/main/java/com/pdz/cheat
+          cat > app/src/main/java/com/pdz/cheat/SaveEdit.java <<'PDZEOF'
+          package com.pdz.cheat;
+
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /** Edit teks murni pada save: hanya menyisipkan satu item di awal player.items. Bagian lain tidak disentuh. */
+          final class SaveEdit {
+              private SaveEdit() {}
+
+              static String addItem(String txt, String id, int count, int condition, int variant) {
+                  if (!id.matches("[a-z0-9_]+")) throw new IllegalArgumentException("ID item tidak valid: " + id);
+                  int p = txt.indexOf("\"player\"");
+                  if (p < 0) throw new IllegalArgumentException("Bagian player tidak ditemukan di save.");
+                  Matcher m = Pattern.compile("\"items\"\\s*:\\s*\\[").matcher(txt);
+                  if (!m.find(p)) throw new IllegalArgumentException("Daftar items milik player tidak ditemukan.");
+                  int at = m.end();
+                  int i = at;
+                  while (i < txt.length() && Character.isWhitespace(txt.charAt(i))) i++;
+                  boolean empty = i < txt.length() && txt.charAt(i) == ']';
+                  String item = "{\"id\":\"" + id + "\",\"count\":" + count + ",\"condition\":" + condition
+                          + ",\"loadedAmmo\":0,\"age\":0.0,\"repairs\":0,\"variant\":" + variant + ",\"blood\":0.0}";
+                  return txt.substring(0, at) + item + (empty ? "" : ",") + txt.substring(at);
+              }
+          }
+          PDZEOF
+          cat > build.gradle <<'PDZEOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          PDZEOF
+          cat > gradle.properties <<'PDZEOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          PDZEOF
+          cat > settings.gradle <<'PDZEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "PDZCheat"
+          include ':app'
+          PDZEOF
+      - name: Build
+        working-directory: pdz
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDZCheat-apk
+          path: pdz/app/build/outputs/apk/debug/app-debug.apk
